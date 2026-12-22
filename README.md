@@ -23,9 +23,16 @@ and would rather sit in cash than force a trade.
 
 - **Fail-safe first.** If the positions call fails or prices look wrong
   (missing, absurd jump, blown-out spread), the tick places no order and
-  exits non-zero. HTTP calls retry transient network/5xx/429 errors with
-  backoff; order retries reuse the same `client_order_id`, which the venue
-  treats as an idempotent replay.
+  exits non-zero. If the *account* call fails (or equity reads outside a
+  sane band), exits/flattening may still run off the known positions, but
+  nothing buys and the split TP/SL lock cannot trip on stale numbers; a
+  split is never anchored to assumed equity. HTTP calls retry transient
+  network/5xx/429 errors with backoff; order retries reuse the same
+  `client_order_id`, which the venue treats as an idempotent replay. A
+  `200` with a rejected/cancelled status is not counted as a fill, and a
+  duplicate side+symbol order in one tick is refused. Live ticks hold an
+  exclusive lock so a slow tick can never overlap the next cron run and
+  reuse an order counter.
 - **Own market data.** predicted.gg serves no quote endpoints, so prices and
   15-minute candles come from Coinbase's public API, with Kraken's public
   ticker as fallback.
@@ -39,18 +46,29 @@ and would rather sit in cash than force a trade.
 - **Split hygiene.** No new buys in the last 90 minutes of a split and
   everything is flattened 50 minutes before the split boundary and the race
   end, so profit is locked per split and nothing is open at the finish.
-  After the boundary the desk rebuilds from small.
+  Flattening is verified by re-reading positions; if anything is still open
+  the tick exits non-zero and the next tick retries inside the 50-minute
+  zone (never a same-tick re-place, which could oversell if the first
+  order's response was merely lost). After the boundary the desk rebuilds
+  from small.
 - **Split lock.** At +$90 split profit or −$70 split loss the desk flattens
   and stops trading that split.
 - **Heartbeat fills.** The race needs at least 10 fills. If order pace falls
   behind (roughly one order per two hours) the desk makes one small
   $750 heartbeat trade — a trim if already exposed, otherwise a buy of the
-  least-weak symbol — instead of churning constantly.
+  least-weak symbol — instead of churning constantly. Heartbeat attempts
+  are at least 30 minutes apart (10 only near a boundary with a real
+  deficit), and a heartbeat never buys while the account is unreadable or
+  the split is already deep in loss.
 - **Tagged orders.** Every order's `client_order_id` is
   `mf1.<MF_COMMIT8>.<n>` with a persistent counter that is saved *before*
   the order is sent, so a crash can never reuse a number.
 - **State** (counter, last prices, split equity) lives outside the repo in
-  `~/.makefun/predicted-crypto-race-01-state.json`, written atomically.
+  `~/.makefun/predicted-crypto-race-01-state.json`, written atomically with
+  fsync plus a `.bak` copy; loading keeps the highest counter ever seen, so
+  a corrupt or deleted state file can never reuse an order number. A price
+  rejected by the jump check is still recorded, so a genuine crash move
+  re-admits the symbol next tick instead of blocking its exits all race.
   Credentials live in `~/.makefun/predicted-crypto-race-01.json` and are
   never committed or printed.
 

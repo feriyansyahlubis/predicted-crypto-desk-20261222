@@ -27,6 +27,8 @@ in this repository: credentials live in ~/.makefun/predicted-crypto-race-01.json
 from __future__ import annotations
 
 import argparse
+import copy
+import fcntl
 import http.client
 import json
 import math
@@ -186,29 +188,64 @@ DEFAULT_STATE = {
     "split_peak_equity": None,
     "split_locked": False,      # TP/SL hit: no new buys this split
     "last_equity": None,
+    "last_heartbeat_at": None,  # ISO time of last heartbeat attempt
 }
 
 
+def _read_state_file(path: Path):
+    try:
+        saved = json.loads(path.read_text())
+        return saved if isinstance(saved, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
 def load_state() -> dict:
+    """Load state, falling back to the .bak copy and always keeping the
+    highest order counter seen: reusing a counter n with a different order
+    body is refused by the venue, so the counter must never go backwards
+    even if the main state file is corrupt or deleted."""
     path = state_path()
-    state = dict(DEFAULT_STATE)
-    if path.is_file():
-        try:
-            saved = json.loads(path.read_text())
-            if isinstance(saved, dict):
-                state.update(saved)
-        except (OSError, json.JSONDecodeError):
-            log("state file corrupt; starting from defaults (counter may reset!)")
+    state = copy.deepcopy(DEFAULT_STATE)
+    candidates = []
+    for candidate in (path, path.with_suffix(".bak")):
+        if candidate.is_file():
+            saved = _read_state_file(candidate)
+            if saved is None:
+                log(f"state file {candidate.name} corrupt; ignoring it")
+            else:
+                candidates.append(saved)
+    if candidates:
+        best = max(candidates, key=lambda s: int(s.get("counter", 0) or 0))
+        state.update(best)
+        state["counter"] = max(int(s.get("counter", 0) or 0) for s in candidates)
     return state
 
 
+def _atomic_write(path: Path, text: str) -> None:
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w") as fh:
+        fh.write(text)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    try:  # make the rename itself durable
+        dir_fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
 def save_state(state: dict) -> None:
-    """Atomic write: temp file in the same directory, then rename."""
+    """Atomic, fsynced write of the state plus a .bak copy (see load_state)."""
     path = state_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(state, indent=2, sort_keys=True))
-    os.replace(tmp, path)
+    text = json.dumps(state, indent=2, sort_keys=True)
+    _atomic_write(path, text)
+    _atomic_write(path.with_suffix(".bak"), text)
 
 
 # --------------------------------------------------------------------------
@@ -251,7 +288,13 @@ def fetch_kraken_prices():
 
 
 def fetch_prices(state):
-    """Return {symbol: {"price": float, "closes": [...]}} for sane symbols."""
+    """Return (market, rejected_prices).
+
+    market: {symbol: {"price": float, "closes": [...]}} for sane symbols.
+    rejected_prices: {symbol: price} dropped by the jump sanity check; the
+    caller still records them as last_price so a genuine >8% move re-admits
+    the symbol next tick instead of locking it out for the rest of the race
+    (which would also block its position exits)."""
     market = {}
     for symbol in SYMBOLS:
         try:
@@ -270,13 +313,16 @@ def fetch_prices(state):
         except Exception as exc:
             log(f"kraken fallback failed ({exc})")
     # Sanity: drop symbols whose price jumped implausibly since last tick.
+    rejected = {}
     for symbol in list(market):
         last = state.get("last_price", {}).get(symbol)
         price = market[symbol]["price"]
         if last and abs(price / last - 1.0) > 0.08:
-            log(f"{symbol}: price jump {last} -> {price} looks wrong; skipping symbol")
+            log(f"{symbol}: price jump {last} -> {price} looks wrong; "
+                "skipping symbol this tick")
+            rejected[symbol] = price
             del market[symbol]
-    return market
+    return market, rejected
 
 
 def ema(values, period):
@@ -397,6 +443,7 @@ class Desk:
         self.state = state
         self.dry_run = dry_run
         self.orders_this_tick = []
+        self.order_status = {}  # symbol -> last venue status this tick
 
     def place(self, side, symbol, qty_text, reason):
         """Place one market order (or print the plan in dry-run).
@@ -405,6 +452,10 @@ class Desk:
         the venue accepts, the next tick can never reuse this n with a
         different body (which the venue would refuse as a conflict).
         """
+        if any(o["symbol"] == symbol and o["side"] == side
+               for o in self.orders_this_tick):
+            log(f"refusing duplicate {side} {symbol} in the same tick")
+            return False
         self.state["counter"] = int(self.state.get("counter", 0)) + 1
         n = self.state["counter"]
         client_order_id = f"mf1.{self.commit8}.{n}"
@@ -421,6 +472,7 @@ class Desk:
             log(f"DRY-RUN would place {side} {qty_text} {symbol} "
                 f"id={client_order_id} ({reason})")
             self.orders_this_tick.append(body)
+            self.order_status[symbol] = "dry-run"
             return True
         save_state(self.state)
         try:
@@ -430,7 +482,23 @@ class Desk:
             log(f"ORDER FAILED {side} {qty_text} {symbol} id={client_order_id} "
                 f"({reason}): {exc}")
             return False
+        if not isinstance(resp, dict):
+            # Unexpected shape: the order may still have landed, so count it
+            # as placed rather than risk a duplicate on the next tick.
+            log(f"ORDER {side} {qty_text} {symbol} id={client_order_id} "
+                f"({reason}) -> unexpected response shape; counted as placed")
+            resp = {}
         order = resp.get("order") or {}
+        status = str(order.get("status") or "").lower()
+        self.order_status[symbol] = status
+        if resp.get("error") or status in (
+                "rejected", "cancelled", "canceled", "expired", "failed"):
+            # A 200 with a rejected status is not a fill and must not
+            # advance the fill-pace counter or the buy cooldown.
+            log(f"ORDER REJECTED {side} {qty_text} {symbol} "
+                f"id={client_order_id} ({reason}) -> status={status} "
+                f"error={resp.get('error')}")
+            return False
         log(f"ORDER {side} {qty_text} {symbol} id={client_order_id} ({reason}) "
             f"-> status={order.get('status')} venue_id={order.get('id')}")
         self.state["orders_placed"] = int(self.state.get("orders_placed", 0)) + 1
@@ -459,14 +527,19 @@ class Desk:
     def sell_position(self, symbol, pos, fraction, instruments, reason):
         """Sell a fraction of a long (or cover a short in full)."""
         if pos["qty"] < 0:  # unexpected short: cover fully, back to long-only
-            return self.place("buy", symbol, format_qty(abs(pos["qty"]), None),
-                              f"cover short: {reason}")
+            raw = str(pos["qty_raw"]).strip().lstrip("-")
+            qty_text = raw if dec(raw) == abs(pos["qty"]) else \
+                format_qty(abs(pos["qty"]), None)
+            return self.place("buy", symbol, qty_text, f"cover short: {reason}")
         if fraction >= 0.999:
             # Exact venue qty string: a full close must not oversell by a digit.
             return self.place("sell", symbol, pos["qty_raw"], reason)
         inst = instruments.get(symbol) or {}
         qty_text = format_qty(pos["qty"] * fraction, dec(inst.get("qty_increment")))
-        if float(qty_text) <= 0 or float(qty_text) >= pos["qty"]:
+        min_qty = dec(inst.get("min_qty"))
+        if float(qty_text) <= 0 or float(qty_text) >= pos["qty"] or \
+                (min_qty and float(qty_text) < min_qty):
+            # A partial below min_qty would just be refused; close in full.
             return self.place("sell", symbol, pos["qty_raw"], reason)
         return self.place("sell", symbol, qty_text, reason)
 
@@ -492,7 +565,7 @@ def parse_iso(text):
         return None
 
 
-def run_tick(dry_run: bool) -> int:
+def _run_tick(dry_run: bool) -> int:
     now = datetime.now(timezone.utc)
     commit8 = os.environ.get("MF_COMMIT8", "dev00000").strip().lower()
     state = load_state()
@@ -510,7 +583,7 @@ def run_tick(dry_run: bool) -> int:
             return 2
 
     # --- market data (public) -------------------------------------------
-    market = fetch_prices(state)
+    market, rejected_prices = fetch_prices(state)
     trends = {s: trend(s, info) for s, info in market.items()}
     for symbol in SYMBOLS:
         if symbol in market:
@@ -522,6 +595,10 @@ def run_tick(dry_run: bool) -> int:
 
     # --- venue state ------------------------------------------------------
     positions, equity, instruments = {}, NOMINAL_EQUITY, {}
+    # account_ok=False means equity is assumed, not read: exits/flatten may
+    # still run off the (known) positions, but nothing may buy and the split
+    # TP/SL lock must not trip on stale numbers.
+    account_ok = token is None
     if token:
         try:
             items = fetch_positions(token)
@@ -532,10 +609,21 @@ def run_tick(dry_run: bool) -> int:
         positions = parse_positions(items, market)
         try:
             account = fetch_account(token)
-            equity = dec(account.get("equity"), None) or equity
+            read_equity = dec(account.get("equity"), None)
+            # With a 5% exposure cap equity cannot legitimately leave this
+            # band; outside it the field is not what we think it is.
+            if read_equity and 0.90 * NOMINAL_EQUITY <= read_equity \
+                    <= 1.10 * NOMINAL_EQUITY:
+                equity = read_equity
+                account_ok = True
+            else:
+                equity = state.get("last_equity") or NOMINAL_EQUITY
+                log(f"account equity {read_equity} outside sane band; "
+                    f"assuming {equity:.2f}, buys disabled this tick")
         except Exception as exc:
             equity = state.get("last_equity") or NOMINAL_EQUITY
-            log(f"account fetch failed ({exc}); equity assumed {equity:.2f}")
+            log(f"account fetch failed ({exc}); equity assumed {equity:.2f}, "
+                "buys disabled this tick")
         instruments = fetch_instruments(token)
     elif dry_run:
         log("dry-run without credentials: showing market view + hypothetical plan")
@@ -552,7 +640,12 @@ def run_tick(dry_run: bool) -> int:
     def finish(code=0):
         for symbol, info in market.items():
             state.setdefault("last_price", {})[symbol] = info["price"]
-        state["last_equity"] = equity
+        for symbol, price in rejected_prices.items():
+            # Record even rejected prints so a real move re-admits the
+            # symbol next tick (see fetch_prices).
+            state.setdefault("last_price", {})[symbol] = price
+        if account_ok:
+            state["last_equity"] = equity
         if not dry_run:
             save_state(state)
         log(f"tick done orders={len(desk.orders_this_tick)} exit={code}")
@@ -569,15 +662,25 @@ def run_tick(dry_run: bool) -> int:
     # --- split bookkeeping --------------------------------------------------
     split = split_of(now)
     if state.get("split_id") != split:
-        state["split_id"] = split
-        state["split_start_equity"] = equity
-        state["split_peak_equity"] = equity
-        state["split_locked"] = False
-        log(f"split {split} begins; start equity {equity:.2f}")
-    split_start = state.get("split_start_equity") or equity
-    split_pnl = equity - split_start
-    state["split_peak_equity"] = max(state.get("split_peak_equity") or equity, equity)
-    drawdown = (state["split_peak_equity"] or equity) - equity
+        if account_ok:
+            state["split_id"] = split
+            state["split_start_equity"] = equity
+            state["split_peak_equity"] = equity
+            state["split_locked"] = False
+            log(f"split {split} begins; start equity {equity:.2f}")
+        else:
+            # Never anchor a split to assumed equity: defer the bookkeeping
+            # to the first tick that can actually read the account.
+            log(f"split {split} begins but account unreadable; "
+                "deferring split bookkeeping, buys disabled")
+    if state.get("split_id") == split and account_ok:
+        split_start = state.get("split_start_equity") or equity
+        split_pnl = equity - split_start
+        state["split_peak_equity"] = max(
+            state.get("split_peak_equity") or equity, equity)
+        drawdown = (state["split_peak_equity"] or equity) - equity
+    else:
+        split_pnl, drawdown = 0.0, 0.0
     log(f"split={split} split_pnl={split_pnl:+.2f} drawdown_from_peak={drawdown:.2f} "
         f"locked={state.get('split_locked')} orders_placed={state.get('orders_placed', 0)}")
 
@@ -586,30 +689,57 @@ def run_tick(dry_run: bool) -> int:
     no_buy_zone = boundary - now <= NO_BUY_BEFORE
 
     def flatten_all(reason):
-        acted = False
-        for symbol, pos in sorted(positions.items()):
-            acted |= desk.sell_position(symbol, pos, 1.0, instruments, reason)
+        """Sell everything, then verify flat by re-reading positions.
+
+        Returns True when flat (or dry-run / orders still working). A failed
+        or unverifiable flatten returns False so the tick exits non-zero and
+        the next tick retries inside the 50-minute flatten zone; it does
+        NOT re-place in the same tick, because a POST whose response was
+        lost may still have landed and a second sell could oversell.
+        """
         if not positions:
             log(f"{reason}: already flat")
-        return acted
+            return True
+        for symbol, pos in sorted(positions.items()):
+            desk.sell_position(symbol, pos, 1.0, instruments, reason)
+        if dry_run or not token:
+            return True
+        try:
+            remaining = parse_positions(fetch_positions(token), market)
+        except Exception as exc:
+            log(f"ERROR: flatten verification failed ({exc}); "
+                "next tick will retry")
+            return False
+        if not remaining:
+            log(f"{reason}: verified flat")
+            return True
+        pending = [s for s in remaining if desk.order_status.get(s) in (
+            "new", "open", "pending", "accepted", "working",
+            "partially_filled")]
+        if len(pending) == len(remaining):
+            log(f"{reason}: orders working for {sorted(remaining)}; "
+                "next tick will re-check")
+            return True
+        log(f"ERROR: still open after flatten ({reason}): "
+            f"{sorted(remaining)}; next tick will retry")
+        return False
 
     # --- hard exits first ---------------------------------------------------
     if flatten_zone:
-        flatten_all(f"flatten before {'split boundary' if split == 1 else 'race end'}")
-        return finish(0)
-    if state.get("split_locked"):
-        flatten_all("split locked (TP/SL); staying flat")
-        return finish(0)
-    if token and split_pnl >= SPLIT_TAKE_PROFIT_USD:
+        ok = flatten_all(
+            f"flatten before {'split boundary' if split == 1 else 'race end'}")
+        return finish(0 if ok else 2)
+    if state.get("split_locked") and state.get("split_id") == split:
+        return finish(0 if flatten_all("split locked (TP/SL); staying flat")
+                      else 2)
+    if token and account_ok and split_pnl >= SPLIT_TAKE_PROFIT_USD:
         state["split_locked"] = True
         log(f"split take-profit hit ({split_pnl:+.2f}); locking split")
-        flatten_all("split take-profit")
-        return finish(0)
-    if token and split_pnl <= SPLIT_STOP_LOSS_USD:
+        return finish(0 if flatten_all("split take-profit") else 2)
+    if token and account_ok and split_pnl <= SPLIT_STOP_LOSS_USD:
         state["split_locked"] = True
         log(f"split stop-loss hit ({split_pnl:+.2f}); locking split")
-        flatten_all("split stop-loss")
-        return finish(0)
+        return finish(0 if flatten_all("split stop-loss") else 2)
 
     if not market:
         log("ERROR: no sane prices; no orders this tick")
@@ -645,7 +775,7 @@ def run_tick(dry_run: bool) -> int:
         return finish(0)
 
     # --- adds: trend-filtered, capped, cooled down --------------------------
-    if not no_buy_zone and split_pnl > -40:
+    if account_ok and not no_buy_zone and split_pnl > -40:
         candidates = []
         for symbol in SYMBOLS:
             if symbol not in market or trends[symbol]["label"] not in ("up", "strong_up"):
@@ -683,6 +813,22 @@ def run_tick(dry_run: bool) -> int:
     silent_too_long = last_order is None or now - last_order >= HEARTBEAT_GAP
     behind_pace = int(state.get("orders_placed", 0)) < pace_target
     if not no_buy_zone and (behind_pace or silent_too_long):
+        # Bound heartbeat attempts: without a gap, a deficit (or repeated
+        # rejections) would fire a heartbeat every 10-minute tick and churn
+        # the spread. 30 minutes normally; 10 only when the fill deadline
+        # is genuinely close and the deficit is real.
+        deficit = pace_target - int(state.get("orders_placed", 0))
+        urgent = boundary - now < timedelta(hours=3) and deficit >= 2
+        min_gap = timedelta(minutes=10) if urgent else timedelta(minutes=30)
+        last_heartbeat = parse_iso(state.get("last_heartbeat_at"))
+        if last_heartbeat and now - last_heartbeat < min_gap:
+            log(f"heartbeat due but last attempt "
+                f"{(now - last_heartbeat).total_seconds() / 60:.0f}m ago; "
+                "holding")
+            return finish(0)
+        # Recorded before the order POST (place() persists state first), so
+        # a crash cannot reset the gap.
+        state["last_heartbeat_at"] = now.isoformat()
         # Prefer trimming a holding when exposure is already meaningful;
         # otherwise buy the least-weak symbol a small slice.
         biggest = max(positions.items(),
@@ -694,6 +840,13 @@ def run_tick(dry_run: bool) -> int:
             fraction = min(1.0, CHUNK_HEARTBEAT_USD / abs(pos["market_value"]))
             desk.sell_position(symbol, pos, fraction, instruments,
                                "heartbeat trim (fill pace)")
+            return finish(0)
+        if not account_ok or split_pnl <= -40:
+            # Fills never justify buying blind or digging a losing split
+            # deeper; pace can be recovered in the other split.
+            log("heartbeat buy skipped: "
+                + ("account unreadable" if not account_ok
+                   else f"split pnl {split_pnl:+.2f}"))
             return finish(0)
         ranked = sorted(
             (s for s in SYMBOLS if s in market),
@@ -717,6 +870,31 @@ def run_tick(dry_run: bool) -> int:
 
     log("hold: no exit, add, or heartbeat triggered")
     return finish(0)
+
+
+def run_tick(dry_run: bool) -> int:
+    """One tick, serialised for live runs.
+
+    A slow tick (retries against a sick venue) must never overlap the next
+    cron tick: two live ticks would read the same counter and could place
+    different orders under the same client_order_id. The lock is held for
+    the whole tick and released by the OS if the process dies. Dry-runs
+    take no lock and write no state.
+    """
+    if dry_run:
+        return _run_tick(dry_run=True)
+    path = state_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(path.with_suffix(".lock"), "a+")
+    try:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("another live tick is already running; skipping this tick")
+            return 0
+        return _run_tick(dry_run=False)
+    finally:
+        lock_fh.close()
 
 
 def main(argv=None) -> int:

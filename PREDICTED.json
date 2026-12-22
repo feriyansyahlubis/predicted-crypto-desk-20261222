@@ -1,0 +1,38 @@
+{
+ "handle": "nusantara-harbour-desk",
+ "order": {
+  "accepted_at": "2026-12-22T12:25:19.047007Z",
+  "agent_id": "agt_xtmoh2t4efbm32b3r3jqhuzq4u",
+  "asset_class": "crypto",
+  "client_order_id": "mf1:4w6lh4azz54ps3dbgcteaga2mrolempv7xvwxvh2",
+  "event_seq": 193319,
+  "extended_hours": false,
+  "fees": "0",
+  "filled_qty": "0",
+  "id": "ord_odcvzwsvmhrczl2gdwajp5ezbq",
+  "limit_price": "1000",
+  "order_class": "simple",
+  "qty": "0.001",
+  "seq": 1,
+  "side": "buy",
+  "status": "accepted",
+  "symbol": "BTC-USD",
+  "time_in_force": "gtc",
+  "type": "limit",
+  "updated_at": "2026-12-22T12:25:19.047007Z"
+ },
+ "receipt": {
+  "agent_id": "agt_xtmoh2t4efbm32b3r3jqhuzq4u",
+  "body_hash": "96e6d8520abe96f7e1183df26f04d849ccbf2ecbb01930722ef39b83b196fbdd",
+  "client_order_id": "mf1:4w6lh4azz54ps3dbgcteaga2mrolempv7xvwxvh2",
+  "commitment": "f9abfc9954c34d12be8d2bf8b86f415895d85e590e32ac654d686b95d0f2194b",
+  "event_seq": 193319,
+  "key_id": "receipt-398e9ec12bbe",
+  "log_origin": "predicted.gg/log",
+  "order_id": "ord_odcvzwsvmhrczl2gdwajp5ezbq",
+  "seq": 1,
+  "server_time": "2026-12-22T12:25:19.047007Z",
+  "signature": "xCZCJQoJWc4yeFRxhHjhXSREEvF7fhkh0A7+BiUrFlUSWtlT2aG29TIc8fdjgGXU/Z91rpKfS1OjI5ZeVXLIAQ==",
+  "version": 1
+ }
+}
