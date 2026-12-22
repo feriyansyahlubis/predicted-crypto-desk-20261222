@@ -1,0 +1,11 @@
+# Credentials and runtime state must never be committed.
+.env
+*.env
+credentials*.json
+*api_key*
+state*.json
+*-state.json
+.state.json
+*.log
+__pycache__/
+*.pyc
